@@ -1,0 +1,302 @@
+{
+  "name": "Support Triage AI Agent",
+  "nodes": [
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "support-triage",
+        "responseMode": "responseNode",
+        "options": {}
+      },
+      "id": "node-webhook",
+      "name": "Webhook",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [240, 300],
+      "webhookId": "support-triage-webhook"
+    },
+    {
+      "parameters": {
+        "jsCode": "const body = $input.first().json.body;\n\n// Guard: reject if message is missing\nif (!body || !body.message) {\n  throw new Error('Missing required field: message');\n}\n\nconst prompt = `You are a support triage agent. Analyze the following customer message and return ONLY a valid JSON object with exactly three fields:\n- \"category\": one of \"billing\", \"technical\", or \"general\"\n- \"urgency\": one of \"high\", \"medium\", or \"low\"\n- \"summary\": a single sentence describing the issue\n\nCustomer message: \"${body.message}\"\n\nRespond with raw JSON only. No markdown, no explanation.`;\n\nreturn [{\n  json: {\n    customer_id: body.customer_id || 'unknown',\n    name: body.name || 'Anonymous',\n    email: body.email || '',\n    message: body.message,\n    channel: body.channel || 'web',\n    prompt\n  }\n}];"
+      },
+      "id": "node-extract",
+      "name": "Extract & Build Prompt",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [460, 300]
+    },
+    {
+      "parameters": {
+        "resource": "chat",
+        "operation": "complete",
+        "model": "gpt-4o-mini",
+        "messages": {
+          "values": [
+            {
+              "role": "system",
+              "content": "You are a JSON-only support triage classifier. Always respond with valid JSON and nothing else."
+            },
+            {
+              "role": "user",
+              "content": "={{ $json.prompt }}"
+            }
+          ]
+        },
+        "options": {
+          "temperature": 0.1,
+          "maxTokens": 200
+        }
+      },
+      "id": "node-openai",
+      "name": "OpenAI — Classify Message",
+      "type": "@n8n/n8n-nodes-langchain.openAi",
+      "typeVersion": 1.4,
+      "position": [680, 300],
+      "credentials": {
+        "openAiApi": {
+          "id": "YOUR_OPENAI_CREDENTIAL_ID",
+          "name": "OpenAI API"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "jsCode": "const aiRaw = $input.first().json.message?.content || $input.first().json.choices?.[0]?.message?.content || '{}';\n\nlet aiResult;\ntry {\n  // Strip markdown code fences if the model wrapped the JSON\n  const cleaned = aiRaw.replace(/```json|```/g, '').trim();\n  aiResult = JSON.parse(cleaned);\n} catch (e) {\n  // Fallback if AI returns malformed JSON\n  aiResult = { category: 'general', urgency: 'low', summary: 'Unable to parse AI response.' };\n}\n\n// Merge upstream context with AI classification\nconst upstream = $('Extract & Build Prompt').first().json;\n\nreturn [{\n  json: {\n    customer_id: upstream.customer_id,\n    name: upstream.name,\n    email: upstream.email,\n    message: upstream.message,\n    channel: upstream.channel,\n    category: aiResult.category || 'general',\n    urgency: aiResult.urgency || 'low',\n    summary: aiResult.summary || '',\n    ticket_id: `TKT-${Date.now()}`\n  }\n}];"
+      },
+      "id": "node-parse",
+      "name": "Parse AI Response",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [900, 300]
+    },
+    {
+      "parameters": {
+        "rules": {
+          "values": [
+            {
+              "conditions": {
+                "options": { "caseSensitive": false, "leftValue": "", "typeValidation": "strict" },
+                "combinator": "and",
+                "conditions": [
+                  {
+                    "leftValue": "={{ $json.urgency }}",
+                    "rightValue": "high",
+                    "operator": { "type": "string", "operation": "equals" }
+                  }
+                ]
+              },
+              "renameOutput": true,
+              "outputKey": "High Urgency"
+            },
+            {
+              "conditions": {
+                "options": { "caseSensitive": false, "leftValue": "", "typeValidation": "strict" },
+                "combinator": "and",
+                "conditions": [
+                  {
+                    "leftValue": "={{ $json.urgency }}",
+                    "rightValue": "medium",
+                    "operator": { "type": "string", "operation": "equals" }
+                  }
+                ]
+              },
+              "renameOutput": true,
+              "outputKey": "Medium Urgency"
+            },
+            {
+              "conditions": {
+                "options": { "caseSensitive": false, "leftValue": "", "typeValidation": "strict" },
+                "combinator": "and",
+                "conditions": [
+                  {
+                    "leftValue": "={{ $json.urgency }}",
+                    "rightValue": "low",
+                    "operator": { "type": "string", "operation": "equals" }
+                  }
+                ]
+              },
+              "renameOutput": true,
+              "outputKey": "Low Urgency"
+            }
+          ]
+        },
+        "options": {}
+      },
+      "id": "node-switch",
+      "name": "Route by Urgency",
+      "type": "n8n-nodes-base.switch",
+      "typeVersion": 3,
+      "position": [1120, 300]
+    },
+    {
+      "parameters": {
+        "select": "channel",
+        "channelId": {
+          "__rl": true,
+          "value": "#support-urgent",
+          "mode": "name"
+        },
+        "text": ":rotating_light: *High-Urgency Ticket*\n\n*Ticket ID:* {{ $json.ticket_id }}\n*Customer:* {{ $json.name }} ({{ $json.email }})\n*Category:* {{ $json.category }}\n*Summary:* {{ $json.summary }}\n*Original Message:* {{ $json.message }}",
+        "otherOptions": {}
+      },
+      "id": "node-slack",
+      "name": "Slack — #support-urgent",
+      "type": "n8n-nodes-base.slack",
+      "typeVersion": 2.2,
+      "position": [1340, 160],
+      "credentials": {
+        "slackApi": {
+          "id": "YOUR_SLACK_CREDENTIAL_ID",
+          "name": "Slack API"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "sendTo": "={{ $json.email }}",
+        "subject": "[{{ $json.ticket_id }}] We received your support request",
+        "message": "Hi {{ $json.name }},\n\nThank you for reaching out. We've received your message and a member of our team will follow up shortly.\n\nHere's a summary of your request:\n{{ $json.summary }}\n\nTicket ID: {{ $json.ticket_id }}\n\nBest,\nSupport Team",
+        "options": {}
+      },
+      "id": "node-email",
+      "name": "Gmail — Send Confirmation",
+      "type": "n8n-nodes-base.gmail",
+      "typeVersion": 2.1,
+      "position": [1340, 300],
+      "credentials": {
+        "gmailOAuth2": {
+          "id": "YOUR_GMAIL_CREDENTIAL_ID",
+          "name": "Gmail OAuth2"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "operation": "append",
+        "documentId": {
+          "__rl": true,
+          "value": "YOUR_GOOGLE_SHEET_ID",
+          "mode": "id"
+        },
+        "sheetName": {
+          "__rl": true,
+          "value": "Tickets",
+          "mode": "name"
+        },
+        "columns": {
+          "mappingMode": "defineBelow",
+          "value": {
+            "ticket_id": "={{ $json.ticket_id }}",
+            "customer_id": "={{ $json.customer_id }}",
+            "name": "={{ $json.name }}",
+            "email": "={{ $json.email }}",
+            "category": "={{ $json.category }}",
+            "urgency": "={{ $json.urgency }}",
+            "summary": "={{ $json.summary }}",
+            "message": "={{ $json.message }}",
+            "channel": "={{ $json.channel }}",
+            "created_at": "={{ $now.toISO() }}"
+          }
+        },
+        "options": {}
+      },
+      "id": "node-sheets",
+      "name": "Google Sheets — Log Ticket",
+      "type": "n8n-nodes-base.googleSheets",
+      "typeVersion": 4.5,
+      "position": [1340, 440],
+      "credentials": {
+        "googleSheetsOAuth2Api": {
+          "id": "YOUR_SHEETS_CREDENTIAL_ID",
+          "name": "Google Sheets OAuth2"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "jsCode": "const data = $input.first().json;\n\nreturn [{\n  json: {\n    status: 'received',\n    ticket_id: data.ticket_id,\n    category: data.category,\n    urgency: data.urgency,\n    summary: data.summary,\n    message: 'Your request has been routed to our team.'\n  }\n}];"
+      },
+      "id": "node-build-response",
+      "name": "Build Response",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1560, 300]
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ JSON.stringify($json) }}",
+        "options": {
+          "responseCode": 200
+        }
+      },
+      "id": "node-respond",
+      "name": "Respond to Webhook",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [1780, 300]
+    }
+  ],
+  "connections": {
+    "Webhook": {
+      "main": [
+        [
+          { "node": "Extract & Build Prompt", "type": "main", "index": 0 }
+        ]
+      ]
+    },
+    "Extract & Build Prompt": {
+      "main": [
+        [
+          { "node": "OpenAI — Classify Message", "type": "main", "index": 0 }
+        ]
+      ]
+    },
+    "OpenAI — Classify Message": {
+      "main": [
+        [
+          { "node": "Parse AI Response", "type": "main", "index": 0 }
+        ]
+      ]
+    },
+    "Parse AI Response": {
+      "main": [
+        [
+          { "node": "Route by Urgency", "type": "main", "index": 0 }
+        ]
+      ]
+    },
+    "Route by Urgency": {
+      "main": [
+        [
+          { "node": "Build Response", "type": "main", "index": 0 }
+        ],
+        [
+          { "node": "Build Response", "type": "main", "index": 0 }
+        ],
+        [
+          { "node": "Build Response", "type": "main", "index": 0 }
+        ]
+      ]
+    },
+    "Build Response": {
+      "main": [
+        [
+          { "node": "Respond to Webhook", "type": "main", "index": 0 }
+        ]
+      ]
+    }
+  },
+  "pinData": {},
+  "settings": {
+    "executionOrder": "v1",
+    "saveManualExecutions": true,
+    "callerPolicy": "workflowsFromSameOwner",
+    "errorWorkflow": ""
+  },
+  "staticData": null,
+  "tags": ["assignment", "ai-agent", "support-triage"],
+  "triggerCount": 1,
+  "updatedAt": "2026-06-14T00:00:00.000Z",
+  "versionId": "1"
+}
